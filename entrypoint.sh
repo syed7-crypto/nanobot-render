@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -e
+
+mkdir -p /root/.nanobot/workspace
+
+# 1. Sync memory from your private GitHub repo
+if [ -n "$GITHUB_STATE_REPO" ] && [ -n "$GITHUB_PAT" ]; then
+  REPO_URL="https://${GITHUB_PAT}@github.com/${GITHUB_STATE_REPO}.git"
+  if [ ! -d "/root/.nanobot/workspace/.git" ]; then
+    git clone "$REPO_URL" /root/.nanobot/workspace || git init /root/.nanobot/workspace
+  else
+    git -C /root/.nanobot/workspace pull --rebase || true
+  fi
+  git -C /root/.nanobot/workspace config user.name "mimikyu-nanobot"
+  git -C /root/.nanobot/workspace config user.email "nanobot@users.noreply.github.com"
+
+  # Auto-backup memory every 10 minutes
+  (
+    while true; do
+      sleep 600
+      cd /root/.nanobot/workspace
+      if [ -n "$(git status --porcelain)" ]; then
+        git add -A
+        git commit -m "chore: sync memory" || true
+        git push "$REPO_URL" HEAD:main || true
+      fi
+    done
+  ) &
+fi
+
+# 2. Configure Groq (Primary) + OpenRouter (Fallback) + Telegram
+cat <<EOF > /root/.nanobot/config.json
+{
+  "providers": {
+    "groq": {
+      "apiKey": "${GROQ_API_KEY}",
+      "apiBase": "https://api.groq.com/openai/v1"
+    },
+    "openrouter": {
+      "apiKey": "${OPENROUTER_API_KEY}"
+    }
+  },
+  "modelPresets": {
+    "GroqFast": {
+      "provider": "groq",
+      "model": "llama-3.3-70b-versatile",
+      "maxTokens": 4096,
+      "contextWindowTokens": 32768,
+      "temperature": 0.2
+    },
+    "OpenRouterBackup": {
+      "provider": "openrouter",
+      "model": "openrouter/free",
+      "maxTokens": 4096,
+      "contextWindowTokens": 65536,
+      "temperature": 0.2
+    }
+  },
+  "agents": {
+    "defaults": {
+      "modelPreset": "GroqFast",
+      "fallbackModels": ["OpenRouterBackup"]
+    }
+  },
+  "channels": {
+    "telegram": {
+      "enabled": true,
+      "token": "${TELEGRAM_TOKEN}",
+      "allowFrom": ["1742195894"]
+    },
+    "websocket": {
+      "enabled": false
+    }
+  }
+}
+EOF
+
+# 3. Start nanobot gateway headlessly (no WebUI)
+nanobot plugins enable telegram || true
+exec nanobot gateway --port "${PORT:-10000}"
