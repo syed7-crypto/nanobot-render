@@ -156,7 +156,9 @@ cat <<EOF > /root/.nanobot/config.json
     "telegram": {
       "enabled": true,
       "token": "${TELEGRAM_TOKEN}",
-      "allowFrom": ["1742195894"]
+      "allowFrom": ["1742195894"],
+      "sendToolHints": false,
+      "sendProgress": false
     },
     "websocket": {
       "enabled": false
