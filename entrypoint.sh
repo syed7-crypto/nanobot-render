@@ -65,17 +65,31 @@ ROUTES = [
 ]
 
 class SmartRouter(BaseHTTPRequestHandler):
-    def do_POST(self):
+def do_POST(self):
         length = int(self.headers.get('Content-Length', 0))
         raw_body = json.loads(self.rfile.read(length))
         for msg in raw_body.get('messages', []):
             msg.pop('reasoning_content', None)
             msg.pop('reasoning', None)
 
-        last_err = b'{\"error\": \"All providers failed\"}'
+        VISION_ROUTES = [
+            ('NVIDIA NIM Vision (deepseek-v4.1-flash)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'deepseek-ai/deepseek-v4.1-flash'),
+            ('NVIDIA NIM Vision (nemotron-3.5-super-vl)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3.5-super-vl-120b-a12b'),
+            ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
+        ]
+
+        has_image = any(
+            isinstance(msg.get('content'), list) and any(
+                part.get('type') in ('image_url', 'image') for part in msg['content'] if isinstance(part, dict)
+            )
+            for msg in raw_body.get('messages', [])
+        )
+        active_routes = VISION_ROUTES if has_image else ROUTES
+
+        last_err = b'{"error": "All providers failed"}'
         last_code = 502
 
-        for idx, (label, url, key, model_id) in enumerate(ROUTES):
+        for idx, (label, url, key, model_id) in enumerate(active_routes):
             if not key:
                 continue
             payload = dict(raw_body)
@@ -108,14 +122,14 @@ class SmartRouter(BaseHTTPRequestHandler):
                         else ('Payload too large (413)' if e.code == 413
                         else f'Upstream error ({e.code})'))
                     )
-                    next_name = ROUTES[idx + 1][0] if idx + 1 < len(ROUTES) else 'none'
+                    next_name = active_routes[idx + 1][0] if idx + 1 < len(ROUTES) else 'none'
                     notify_tg(f'⚡ Mimi notice: {label} hit {reason} — switching to {next_name}...')
                     continue
                 break
             except Exception as e:
                 last_code = 502
                 last_err = json.dumps({'error': str(e)}).encode()
-                next_name = ROUTES[idx + 1][0] if idx + 1 < len(ROUTES) else 'none'
+                next_name = active_routes[idx + 1][0] if idx + 1 < len(ROUTES) else 'none'
                 notify_tg(f'⚡ Mimi notice: {label} connection error — switching to {next_name}...')
                 continue
 
