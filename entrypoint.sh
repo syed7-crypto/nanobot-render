@@ -28,39 +28,38 @@ if [ -n "$GITHUB_STATE_REPO" ] && [ -n "$GITHUB_PAT" ]; then
   ) &
 fi
 
-# 2. Configure Groq (Primary) + OpenRouter (Fallback) + Telegram
+# 2. Configure OpenRouter (Primary) + Groq (Fallback) + Telegram
 cat <<EOF > /root/.nanobot/config.json
 {
   "providers": {
+    "openrouter": {
+      "apiKey": "${OPENROUTER_API_KEY}"
+    },
     "groq": {
       "apiKey": "${GROQ_API_KEY}",
       "apiBase": "https://api.groq.com/openai/v1"
-    },
-    "openrouter": {
-      "apiKey": "${OPENROUTER_API_KEY}"
     }
   },
   "modelPresets": {
-    "GroqPrimary": {
-      "provider": "groq",
-      "model": "qwen/qwen3.8-27b",
-      "reasoningEffort": "none",
-      "maxTokens": 4096,
-      "contextWindowTokens": 65536,
-      "temperature": 0.2
-    },
-    "OpenRouterBackup": {
+    "OpenRouterPrimary": {
       "provider": "openrouter",
       "model": "openrouter/free",
       "maxTokens": 4096,
       "contextWindowTokens": 65536,
       "temperature": 0.2
+    },
+    "GroqBackup": {
+      "provider": "groq",
+      "model": "llama-3.1-8b-instant",
+      "maxTokens": 2048,
+      "contextWindowTokens": 16384,
+      "temperature": 0.2
     }
   },
   "agents": {
     "defaults": {
-      "modelPreset": "GroqPrimary",
-      "fallbackModels": ["OpenRouterBackup"]
+      "modelPreset": "OpenRouterPrimary",
+      "fallbackModels": ["GroqBackup"]
     }
   },
   "channels": {
