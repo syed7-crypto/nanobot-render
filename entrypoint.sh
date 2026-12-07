@@ -28,13 +28,13 @@ if [ -n "$GITHUB_STATE_REPO" ] && [ -n "$GITHUB_PAT" ]; then
   ) &
 fi
 
-# 1.5 Smart Multi-Provider Router (Google AI Studio -> OpenRouter -> Groq) with Telegram Failover Alerts
+# 1.5 Smart Multi-Provider Router (OpenRouter -> Cerebras -> Groq) with Telegram Failover Alerts
 python3 -c "
 import os, json, time, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-GEMINI_KEY = os.environ.get('GEMINI_API_KEY', '')
 OPENROUTER_KEY = os.environ.get('OPENROUTER_API_KEY', '')
+CEREBRAS_KEY = os.environ.get('CEREBRAS_API_KEY', '')
 GROQ_KEY = os.environ.get('GROQ_API_KEY', '')
 TG_TOKEN = os.environ.get('TELEGRAM_TOKEN', '')
 CHAT_ID = '1742195894'
@@ -58,9 +58,9 @@ def notify_tg(text):
         pass
 
 ROUTES = [
-    ('Google AI Studio (gemini-3.8-flash)', 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.8-flash'),
-    ('Google AI Studio (gemini-3.5-flash-lite)', 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.5-flash-lite'),
     ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
+    ('Cerebras (gpt-oss-120b)', 'https://api.cerebras.ai/v1/chat/completions', CEREBRAS_KEY, 'gpt-oss-120b'),
+    ('Cerebras (qwen-3.8-27b)', 'https://api.cerebras.ai/v1/chat/completions', CEREBRAS_KEY, 'qwen-3.8-27b'),
     ('Groq (qwen/qwen3.8-27b)', 'https://api.groq.com/openai/v1/chat/completions', GROQ_KEY, 'qwen/qwen3.8-27b'),
 ]
 
@@ -83,9 +83,12 @@ class SmartRouter(BaseHTTPRequestHandler):
             headers = {
                 'Authorization': f'Bearer {key}',
                 'Content-Type': 'application/json',
-                'HTTP-Referer': 'https://github.com/syed7-crypto',
-                'X-Title': 'mimikyu-nanobot'
+                'User-Agent': 'mimikyu-nanobot/1.0'
             }
+            if 'openrouter.ai' in url:
+                headers['HTTP-Referer'] = 'https://github.com/syed7-crypto'
+                headers['X-Title'] = 'mimikyu-nanobot'
+
             req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method='POST')
             try:
                 with urllib.request.urlopen(req, timeout=120) as r:
@@ -99,7 +102,11 @@ class SmartRouter(BaseHTTPRequestHandler):
                 last_code = e.code
                 last_err = e.read()
                 if e.code in (429, 502, 503, 504, 413):
-                    reason = 'Rate limit (429)' if e.code == 429 else ('Payload too large (413)' if e.code == 413 else f'Upstream error ({e.code})')
+                    reason = (
+                        'Rate limit (429)' if e.code == 429
+                        else ('Payload too large (413)' if e.code == 413
+                        else f'Upstream error ({e.code})')
+                    )
                     next_name = ROUTES[idx + 1][0] if idx + 1 < len(ROUTES) else 'none'
                     notify_tg(f'⚡ Mimi notice: {label} hit {reason} — switching to {next_name}...')
                     continue
