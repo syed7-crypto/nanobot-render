@@ -28,8 +28,8 @@ if [ -n "$GITHUB_STATE_REPO" ] && [ -n "$GITHUB_PAT" ]; then
   ) &
 fi
 
-# 1.5 Smart Multi-Provider Router (NVIDIA NIM -> OpenRouter -> Groq) with Telegram Failover Alerts
-python3 -c "
+# 1.5 Write & start Smart Multi-Provider Router (NVIDIA NIM + Vision -> OpenRouter -> Groq)
+cat << 'EOF' > /tmp/router.py
 import os, json, time, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
@@ -64,19 +64,19 @@ ROUTES = [
     ('Groq (qwen/qwen3.8-27b)', 'https://api.groq.com/openai/v1/chat/completions', GROQ_KEY, 'qwen/qwen3.8-27b'),
 ]
 
+VISION_ROUTES = [
+    ('NVIDIA NIM Vision (deepseek-v4.1-flash)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'deepseek-ai/deepseek-v4.1-flash'),
+    ('NVIDIA NIM Vision (nemotron-3.5-super-vl)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3.5-super-vl-120b-a12b'),
+    ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
+]
+
 class SmartRouter(BaseHTTPRequestHandler):
-def do_POST(self):
+    def do_POST(self):
         length = int(self.headers.get('Content-Length', 0))
         raw_body = json.loads(self.rfile.read(length))
         for msg in raw_body.get('messages', []):
             msg.pop('reasoning_content', None)
             msg.pop('reasoning', None)
-
-        VISION_ROUTES = [
-            ('NVIDIA NIM Vision (deepseek-v4.1-flash)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'deepseek-ai/deepseek-v4.1-flash'),
-            ('NVIDIA NIM Vision (nemotron-3.5-super-vl)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3.5-super-vl-120b-a12b'),
-            ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
-        ]
 
         has_image = any(
             isinstance(msg.get('content'), list) and any(
@@ -122,14 +122,14 @@ def do_POST(self):
                         else ('Payload too large (413)' if e.code == 413
                         else f'Upstream error ({e.code})'))
                     )
-                    next_name = active_routes[idx + 1][0] if idx + 1 < len(ROUTES) else 'none'
+                    next_name = active_routes[idx + 1][0] if idx + 1 < len(active_routes) else 'none'
                     notify_tg(f'⚡ Mimi notice: {label} hit {reason} — switching to {next_name}...')
                     continue
                 break
             except Exception as e:
                 last_code = 502
                 last_err = json.dumps({'error': str(e)}).encode()
-                next_name = active_routes[idx + 1][0] if idx + 1 < len(ROUTES) else 'none'
+                next_name = active_routes[idx + 1][0] if idx + 1 < len(active_routes) else 'none'
                 notify_tg(f'⚡ Mimi notice: {label} connection error — switching to {next_name}...')
                 continue
 
@@ -138,10 +138,13 @@ def do_POST(self):
         self.end_headers()
         self.wfile.write(last_err)
 
-    def log_message(self, *a): pass
+    def log_message(self, *a):
+        pass
 
-ThreadingHTTPServer(('127.0.0.1', 11435), SmartRouter).serve_forever()
-" &
+if __name__ == '__main__':
+    ThreadingHTTPServer(('127.0.0.1', 11435), SmartRouter).serve_forever()
+EOF
+python3 /tmp/router.py &
 
 # 2. Point nanobot to the SmartRouter + Telegram
 cat <<EOF > /root/.nanobot/config.json
@@ -190,7 +193,7 @@ cat <<EOF > /root/.nanobot/.env
 GH_READ_TOKEN=${GH_READ_TOKEN}
 TELEGRAM_TOKEN=${TELEGRAM_TOKEN}
 GITHUB_GROUP_ID=-5188270404
-GMAIL_GROUP_ID=5518998671
+GMAIL_GROUP_ID=-5518998671
 GMAIL_USER=${GMAIL_USER}
 GMAIL_APP_PASSWORD=${GMAIL_APP_PASSWORD}
 EOF
