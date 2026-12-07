@@ -157,6 +157,7 @@ cat <<EOF > /root/.nanobot/config.json
       "enabled": true,
       "token": "${TELEGRAM_TOKEN}",
       "allowFrom": ["1742195894"],
+      "groupPolicy": "open",
       "sendToolHints": false,
       "sendProgress": false
     },
@@ -170,6 +171,14 @@ EOF
 # 3. Keep 0.0.0.0:$PORT open for Render & Cloudflare Keep-Alive
 python3 -m http.server "${PORT:-10000}" --bind 0.0.0.0 >/dev/null 2>&1 &
 
-# 4. Enable Telegram plugin and start headless gateway
+# 4. Write secrets to /root/.nanobot/.env (outside git workspace) so subshells & cron scripts can read them
+cat <<EOF > /root/.nanobot/.env
+GH_READ_TOKEN=${GH_READ_TOKEN}
+TELEGRAM_TOKEN=${TELEGRAM_TOKEN}
+GITHUB_GROUP_ID=-5188270404
+EOF
+chmod 600 /root/.nanobot/.env
+
+# 5. Enable Telegram plugin and start headless gateway
 nanobot plugins enable telegram || true
 exec nanobot gateway
