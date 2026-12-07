@@ -28,12 +28,55 @@ if [ -n "$GITHUB_STATE_REPO" ] && [ -n "$GITHUB_PAT" ]; then
   ) &
 fi
 
-# 2. Configure Multi-Model Free Fallback Chain (OpenRouter + Groq) + Telegram
+# 1.5 Tiny sanitizer proxy so openrouter/free & reasoning models never crash multi-turn tool calls
+python3 -c "
+import json, urllib.request, urllib.error
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+class Proxy(BaseHTTPRequestHandler):
+    def do_POST(self):
+        length = int(self.headers.get('Content-Length', 0))
+        body = json.loads(self.rfile.read(length))
+        for msg in body.get('messages', []):
+            msg.pop('reasoning_content', None)
+            msg.pop('reasoning', None)
+        target = 'https://openrouter.ai/api/v1' + self.path
+        req = urllib.request.Request(
+            target,
+            data=json.dumps(body).encode(),
+            headers={
+                'Authorization': self.headers.get('Authorization', ''),
+                'Content-Type': 'application/json',
+                'HTTP-Referer': 'https://github.com/syed7-crypto',
+                'X-Title': 'mimikyu-nanobot'
+            },
+            method='POST'
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                resp = r.read()
+                self.send_response(r.status)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(resp)
+        except urllib.error.HTTPError as e:
+            err = e.read()
+            self.send_response(e.code)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(err)
+    def log_message(self, *a): pass
+
+ThreadingHTTPServer(('127.0.0.1', 11435), Proxy).serve_forever()
+" &
+
+# 2. Configure Dynamic OpenRouter Router + Verified Groq Fallback + Telegram
 cat <<EOF > /root/.nanobot/config.json
 {
   "providers": {
     "openrouter": {
-      "apiKey": "${OPENROUTER_API_KEY}"
+      "apiKey": "${OPENROUTER_API_KEY}",
+      "apiBase": "http://127.0.0.1:11435"
     },
     "groq": {
       "apiKey": "${GROQ_API_KEY}",
@@ -41,30 +84,17 @@ cat <<EOF > /root/.nanobot/config.json
     }
   },
   "modelPresets": {
-    "OpenRouterPrimary": {
+    "OpenRouterAuto": {
       "provider": "openrouter",
-      "model": "google/gemma-4-31b-it:free",
-      "maxTokens": 4096,
-      "contextWindowTokens": 65536,
-      "temperature": 0.2
-    },
-    "OpenRouterCoding": {
-      "provider": "openrouter",
-      "model": "recursive/flint-v1.1:free",
-      "maxTokens": 4096,
-      "contextWindowTokens": 65536,
-      "temperature": 0.2
-    },
-    "OpenRouterFast": {
-      "provider": "openrouter",
-      "model": "google/gemma-4-26b-a4b-it:free",
+      "model": "openrouter/free",
       "maxTokens": 4096,
       "contextWindowTokens": 65536,
       "temperature": 0.2
     },
     "GroqBackup": {
       "provider": "groq",
-      "model": "llama-3.1-8b-instant",
+      "model": "qwen/qwen3.8-27b",
+      "reasoningEffort": "none",
       "maxTokens": 2048,
       "contextWindowTokens": 16384,
       "temperature": 0.2
@@ -72,8 +102,8 @@ cat <<EOF > /root/.nanobot/config.json
   },
   "agents": {
     "defaults": {
-      "modelPreset": "OpenRouterPrimary",
-      "fallbackModels": ["OpenRouterCoding", "OpenRouterFast", "GroqBackup"]
+      "modelPreset": "OpenRouterAuto",
+      "fallbackModels": ["GroqBackup"]
     }
   },
   "channels": {
