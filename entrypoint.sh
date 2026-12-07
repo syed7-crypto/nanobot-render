@@ -28,13 +28,13 @@ if [ -n "$GITHUB_STATE_REPO" ] && [ -n "$GITHUB_PAT" ]; then
   ) &
 fi
 
-# 1.5 Smart Multi-Provider Router (OpenRouter -> Cerebras -> Groq) with Telegram Failover Alerts
+# 1.5 Smart Multi-Provider Router (OpenRouter -> NVIDIA NIM -> Groq) with Telegram Failover Alerts
 python3 -c "
 import os, json, time, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 OPENROUTER_KEY = os.environ.get('OPENROUTER_API_KEY', '')
-CEREBRAS_KEY = os.environ.get('CEREBRAS_API_KEY', '')
+NVIDIA_KEY = os.environ.get('NVIDIA_API_KEY', '')
 GROQ_KEY = os.environ.get('GROQ_API_KEY', '')
 TG_TOKEN = os.environ.get('TELEGRAM_TOKEN', '')
 CHAT_ID = '1742195894'
@@ -59,8 +59,8 @@ def notify_tg(text):
 
 ROUTES = [
     ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
-    ('Cerebras (gpt-oss-120b)', 'https://api.cerebras.ai/v1/chat/completions', CEREBRAS_KEY, 'gpt-oss-120b'),
-    ('Cerebras (qwen-3.8-27b)', 'https://api.cerebras.ai/v1/chat/completions', CEREBRAS_KEY, 'qwen-3.8-27b'),
+    ('NVIDIA NIM (llama-3.3-70b-instruct)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'meta/llama-3.3-70b-instruct'),
+    ('NVIDIA NIM (nemotron-3.5-lightning)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3.5-lightning-30b-a3b'),
     ('Groq (qwen/qwen3.8-27b)', 'https://api.groq.com/openai/v1/chat/completions', GROQ_KEY, 'qwen/qwen3.8-27b'),
 ]
 
