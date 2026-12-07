@@ -41,11 +41,18 @@ cat <<EOF > /root/.nanobot/config.json
     }
   },
   "modelPresets": {
-    "GroqFast": {
+    "GroqPrimary": {
       "provider": "groq",
-      "model": "llama-3.3-70b-versatile",
+      "model": "openai/gpt-oss-120b",
       "maxTokens": 4096,
-      "contextWindowTokens": 32768,
+      "contextWindowTokens": 65536,
+      "temperature": 0.2
+    },
+    "GroqFastBackup": {
+      "provider": "groq",
+      "model": "openai/gpt-oss-20b",
+      "maxTokens": 4096,
+      "contextWindowTokens": 65536,
       "temperature": 0.2
     },
     "OpenRouterBackup": {
@@ -58,8 +65,8 @@ cat <<EOF > /root/.nanobot/config.json
   },
   "agents": {
     "defaults": {
-      "modelPreset": "GroqFast",
-      "fallbackModels": ["OpenRouterBackup"]
+      "modelPreset": "GroqPrimary",
+      "fallbackModels": ["GroqFastBackup", "OpenRouterBackup"]
     }
   },
   "channels": {
