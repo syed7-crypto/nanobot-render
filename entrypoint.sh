@@ -28,7 +28,7 @@ if [ -n "$GITHUB_STATE_REPO" ] && [ -n "$GITHUB_PAT" ]; then
   ) &
 fi
 
-# 2. Configure OpenRouter (Primary) + Groq (Fallback) + Telegram
+# 2. Configure Multi-Model Free Fallback Chain (OpenRouter + Groq) + Telegram
 cat <<EOF > /root/.nanobot/config.json
 {
   "providers": {
@@ -43,7 +43,21 @@ cat <<EOF > /root/.nanobot/config.json
   "modelPresets": {
     "OpenRouterPrimary": {
       "provider": "openrouter",
-      "model": "openrouter/free",
+      "model": "google/gemma-4-31b-it:free",
+      "maxTokens": 4096,
+      "contextWindowTokens": 65536,
+      "temperature": 0.2
+    },
+    "OpenRouterCoding": {
+      "provider": "openrouter",
+      "model": "recursive/flint-v1.1:free",
+      "maxTokens": 4096,
+      "contextWindowTokens": 65536,
+      "temperature": 0.2
+    },
+    "OpenRouterFast": {
+      "provider": "openrouter",
+      "model": "google/gemma-4-26b-a4b-it:free",
       "maxTokens": 4096,
       "contextWindowTokens": 65536,
       "temperature": 0.2
@@ -59,7 +73,7 @@ cat <<EOF > /root/.nanobot/config.json
   "agents": {
     "defaults": {
       "modelPreset": "OpenRouterPrimary",
-      "fallbackModels": ["GroqBackup"]
+      "fallbackModels": ["OpenRouterCoding", "OpenRouterFast", "GroqBackup"]
     }
   },
   "channels": {
