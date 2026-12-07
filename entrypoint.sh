@@ -28,13 +28,13 @@ if [ -n "$GITHUB_STATE_REPO" ] && [ -n "$GITHUB_PAT" ]; then
   ) &
 fi
 
-# 1.5 Smart Multi-Provider Router (OpenRouter -> NVIDIA NIM -> Groq) with Telegram Failover Alerts
+# 1.5 Smart Multi-Provider Router (NVIDIA NIM -> OpenRouter -> Groq) with Telegram Failover Alerts
 python3 -c "
 import os, json, time, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-OPENROUTER_KEY = os.environ.get('OPENROUTER_API_KEY', '')
 NVIDIA_KEY = os.environ.get('NVIDIA_API_KEY', '')
+OPENROUTER_KEY = os.environ.get('OPENROUTER_API_KEY', '')
 GROQ_KEY = os.environ.get('GROQ_API_KEY', '')
 TG_TOKEN = os.environ.get('TELEGRAM_TOKEN', '')
 CHAT_ID = '1742195894'
@@ -58,9 +58,9 @@ def notify_tg(text):
         pass
 
 ROUTES = [
-    ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
-    ('NVIDIA NIM (llama-3.3-70b-instruct)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'meta/llama-3.3-70b-instruct'),
     ('NVIDIA NIM (nemotron-3.5-lightning)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3.5-lightning-30b-a3b'),
+    ('NVIDIA NIM (deepseek-v4.1-flash)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'deepseek-ai/deepseek-v4.1-flash'),
+    ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
     ('Groq (qwen/qwen3.8-27b)', 'https://api.groq.com/openai/v1/chat/completions', GROQ_KEY, 'qwen/qwen3.8-27b'),
 ]
 
@@ -101,11 +101,12 @@ class SmartRouter(BaseHTTPRequestHandler):
             except urllib.error.HTTPError as e:
                 last_code = e.code
                 last_err = e.read()
-                if e.code in (429, 502, 503, 504, 413):
+                if e.code in (404, 410, 413, 429, 502, 503, 504):
                     reason = (
                         'Rate limit (429)' if e.code == 429
+                        else ('Model retired (410)' if e.code == 410
                         else ('Payload too large (413)' if e.code == 413
-                        else f'Upstream error ({e.code})')
+                        else f'Upstream error ({e.code})'))
                     )
                     next_name = ROUTES[idx + 1][0] if idx + 1 < len(ROUTES) else 'none'
                     notify_tg(f'⚡ Mimi notice: {label} hit {reason} — switching to {next_name}...')
