@@ -28,82 +28,120 @@ if [ -n "$GITHUB_STATE_REPO" ] && [ -n "$GITHUB_PAT" ]; then
   ) &
 fi
 
-# 1.5 Tiny sanitizer proxy so openrouter/free & reasoning models never crash multi-turn tool calls
+# 1.5 Smart Multi-Provider Router (Google AI Studio -> OpenRouter -> Groq) with Telegram Failover Alerts
 python3 -c "
-import json, urllib.request, urllib.error
+import os, json, time, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
-class Proxy(BaseHTTPRequestHandler):
+GEMINI_KEY = os.environ.get('GEMINI_API_KEY', '')
+OPENROUTER_KEY = os.environ.get('OPENROUTER_API_KEY', '')
+GROQ_KEY = os.environ.get('GROQ_API_KEY', '')
+TG_TOKEN = os.environ.get('TELEGRAM_TOKEN', '')
+CHAT_ID = '1742195894'
+last_alert = 0
+
+def notify_tg(text):
+    global last_alert
+    now = time.time()
+    if not TG_TOKEN or (now - last_alert) < 20:
+        return
+    last_alert = now
+    try:
+        req = urllib.request.Request(
+            f'https://api.telegram.org/bot{TG_TOKEN}/sendMessage',
+            data=json.dumps({'chat_id': CHAT_ID, 'text': text}).encode(),
+            headers={'Content-Type': 'application/json'},
+            method='POST'
+        )
+        urllib.request.urlopen(req, timeout=5).read()
+    except Exception:
+        pass
+
+ROUTES = [
+    ('Google AI Studio (gemini-3.8-flash)', 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.8-flash'),
+    ('Google AI Studio (gemini-3.5-flash-lite)', 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.5-flash-lite'),
+    ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
+    ('Groq (qwen/qwen3.8-27b)', 'https://api.groq.com/openai/v1/chat/completions', GROQ_KEY, 'qwen/qwen3.8-27b'),
+]
+
+class SmartRouter(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get('Content-Length', 0))
-        body = json.loads(self.rfile.read(length))
-        for msg in body.get('messages', []):
+        raw_body = json.loads(self.rfile.read(length))
+        for msg in raw_body.get('messages', []):
             msg.pop('reasoning_content', None)
             msg.pop('reasoning', None)
-        target = 'https://openrouter.ai/api/v1' + self.path
-        req = urllib.request.Request(
-            target,
-            data=json.dumps(body).encode(),
-            headers={
-                'Authorization': self.headers.get('Authorization', ''),
+
+        last_err = b'{\"error\": \"All providers failed\"}'
+        last_code = 502
+
+        for idx, (label, url, key, model_id) in enumerate(ROUTES):
+            if not key:
+                continue
+            payload = dict(raw_body)
+            payload['model'] = model_id
+            headers = {
+                'Authorization': f'Bearer {key}',
                 'Content-Type': 'application/json',
                 'HTTP-Referer': 'https://github.com/syed7-crypto',
                 'X-Title': 'mimikyu-nanobot'
-            },
-            method='POST'
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=120) as r:
-                resp = r.read()
-                self.send_response(r.status)
-                self.send_header('Content-Type', 'application/json')
-                self.end_headers()
-                self.wfile.write(resp)
-        except urllib.error.HTTPError as e:
-            err = e.read()
-            self.send_response(e.code)
-            self.send_header('Content-Type', 'application/json')
-            self.end_headers()
-            self.wfile.write(err)
+            }
+            req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method='POST')
+            try:
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    resp = r.read()
+                    self.send_response(r.status)
+                    self.send_header('Content-Type', 'application/json')
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+            except urllib.error.HTTPError as e:
+                last_code = e.code
+                last_err = e.read()
+                if e.code in (429, 502, 503, 504, 413):
+                    reason = 'Rate limit (429)' if e.code == 429 else ('Payload too large (413)' if e.code == 413 else f'Upstream error ({e.code})')
+                    next_name = ROUTES[idx + 1][0] if idx + 1 < len(ROUTES) else 'none'
+                    notify_tg(f'⚡ Mimi notice: {label} hit {reason} — switching to {next_name}...')
+                    continue
+                break
+            except Exception as e:
+                last_code = 502
+                last_err = json.dumps({'error': str(e)}).encode()
+                next_name = ROUTES[idx + 1][0] if idx + 1 < len(ROUTES) else 'none'
+                notify_tg(f'⚡ Mimi notice: {label} connection error — switching to {next_name}...')
+                continue
+
+        self.send_response(last_code)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(last_err)
+
     def log_message(self, *a): pass
 
-ThreadingHTTPServer(('127.0.0.1', 11435), Proxy).serve_forever()
+ThreadingHTTPServer(('127.0.0.1', 11435), SmartRouter).serve_forever()
 " &
 
-# 2. Configure Dynamic OpenRouter Router + Verified Groq Fallback + Telegram
+# 2. Point nanobot to the SmartRouter + Telegram
 cat <<EOF > /root/.nanobot/config.json
 {
   "providers": {
-    "openrouter": {
-      "apiKey": "${OPENROUTER_API_KEY}",
+    "custom": {
+      "apiKey": "router-local",
       "apiBase": "http://127.0.0.1:11435"
-    },
-    "groq": {
-      "apiKey": "${GROQ_API_KEY}",
-      "apiBase": "https://api.groq.com/openai/v1"
     }
   },
   "modelPresets": {
-    "OpenRouterAuto": {
-      "provider": "openrouter",
-      "model": "openrouter/free",
+    "SmartAuto": {
+      "provider": "custom",
+      "model": "smart-auto",
       "maxTokens": 4096,
       "contextWindowTokens": 65536,
-      "temperature": 0.2
-    },
-    "GroqBackup": {
-      "provider": "groq",
-      "model": "qwen/qwen3.8-27b",
-      "reasoningEffort": "none",
-      "maxTokens": 2048,
-      "contextWindowTokens": 16384,
       "temperature": 0.2
     }
   },
   "agents": {
     "defaults": {
-      "modelPreset": "OpenRouterAuto",
-      "fallbackModels": ["GroqBackup"]
+      "modelPreset": "SmartAuto"
     }
   },
   "channels": {
