@@ -75,6 +75,9 @@ cat <<EOF > /root/.nanobot/config.json
 }
 EOF
 
-# 3. Start nanobot gateway headlessly (no WebUI)
+# 3. Keep 0.0.0.0:$PORT open for Render & Cloudflare Keep-Alive
+python3 -m http.server "${PORT:-10000}" --bind 0.0.0.0 >/dev/null 2>&1 &
+
+# 4. Enable Telegram plugin and start headless gateway
 nanobot plugins enable telegram || true
-exec nanobot gateway --port "${PORT:-10000}"
+exec nanobot gateway
