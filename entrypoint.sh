@@ -37,6 +37,8 @@ NVIDIA_KEY = os.environ.get('NVIDIA_API_KEY', '')
 OPENROUTER_KEY = os.environ.get('OPENROUTER_API_KEY', '')
 GROQ_KEY = os.environ.get('GROQ_API_KEY', '')
 TG_TOKEN = os.environ.get('TELEGRAM_TOKEN', '')
+VAL_PROXY = os.environ.get('VAL_PROXY_URL', '').rstrip('/')
+GEMINI_KEY = os.environ.get('GEMINI_API_KEY', '')
 CHAT_ID = '1742195894'
 last_alert = 0
 
