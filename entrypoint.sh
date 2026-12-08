@@ -28,7 +28,7 @@ if [ -n "$GITHUB_STATE_REPO" ] && [ -n "$GITHUB_PAT" ]; then
   ) &
 fi
 
-# 1.5 Write & start Smart Multi-Provider Router (NVIDIA NIM + Vision -> OpenRouter -> Groq)
+# 1.5 Write & start Smart Multi-Provider Router with Cooldowns + Direct Model Pinning
 cat << 'EOF' > /tmp/router.py
 import os, json, time, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -36,10 +36,13 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 NVIDIA_KEY = os.environ.get('NVIDIA_API_KEY', '')
 OPENROUTER_KEY = os.environ.get('OPENROUTER_API_KEY', '')
 GROQ_KEY = os.environ.get('GROQ_API_KEY', '')
-TG_TOKEN = os.environ.get('TELEGRAM_TOKEN', '')
 VAL_PROXY = os.environ.get('VAL_PROXY_URL', '').rstrip('/')
 GEMINI_KEY = os.environ.get('GEMINI_API_KEY', '')
+TG_TOKEN = os.environ.get('TELEGRAM_TOKEN', '')
 CHAT_ID = '1742195894'
+
+COOLDOWN_SEC = 300  # 5-minute cooldown after an error/503/429
+COOLDOWNS = {}      # {model_id: expire_timestamp}
 last_alert = 0
 
 def notify_tg(text):
@@ -61,20 +64,21 @@ def notify_tg(text):
 
 ROUTES = [
     ('Google AI Studio (gemini-3.8-flash)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.8-flash'),
-    ('Google AI Studio (gemini-3.5-flash-lite)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.5-flash-lite'),
     ('NVIDIA NIM (nemotron-3-ultra-550b)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3-ultra-550b-a55b'),
     ('NVIDIA NIM (mistral-large-4)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'mistralai/mistral-large-4'),
+    ('Google AI Studio (gemini-3.5-flash-lite)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.5-flash-lite'),
     ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
     ('Groq (qwen/qwen3.8-27b)', 'https://api.groq.com/openai/v1/chat/completions', GROQ_KEY, 'qwen/qwen3.8-27b'),
 ]
 
 VISION_ROUTES = [
     ('Google AI Studio Vision (gemini-3.8-flash)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.8-flash'),
-    ('Google AI Studio (gemini-3.6-flash)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.6-flash'),
-    ('Google AI Studio Vision (gemini-3.5-flash-lite)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.5-flash-lite'),
     ('NVIDIA NIM Vision (nemotron-3.5-super-vl)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3.5-super-vl-120b-a12b'),
+    ('NVIDIA NIM Vision (mistral-large-4)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'mistralai/mistral-large-4'),
     ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
 ]
+
+ALL_ROUTES = {m: (lbl, u, k, m) for (lbl, u, k, m) in (ROUTES + VISION_ROUTES)}
 
 class SmartRouter(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -84,17 +88,24 @@ class SmartRouter(BaseHTTPRequestHandler):
             msg.pop('reasoning_content', None)
             msg.pop('reasoning', None)
 
-        has_image = any(
-            isinstance(msg.get('content'), list) and any(
-                part.get('type') in ('image_url', 'image') for part in msg['content'] if isinstance(part, dict)
+        requested_model = raw_body.get('model', 'smart-auto')
+        was_streaming = bool(raw_body.get('stream'))
+
+        if requested_model != 'smart-auto' and requested_model in ALL_ROUTES:
+            active_routes = [ALL_ROUTES[requested_model]]
+        else:
+            has_image = any(
+                isinstance(msg.get('content'), list) and any(
+                    part.get('type') in ('image_url', 'image') for part in msg['content'] if isinstance(part, dict)
+                )
+                for msg in raw_body.get('messages', [])
             )
-            for msg in raw_body.get('messages', [])
-        )
-        active_routes = VISION_ROUTES if has_image else ROUTES
+            pool = VISION_ROUTES if has_image else ROUTES
+            now = time.time()
+            active_routes = [r for r in pool if COOLDOWNS.get(r[3], 0) <= now] or pool
 
         last_err = b'{"error": "All providers failed"}'
         last_code = 502
-        was_streaming = bool(raw_body.get('stream'))
 
         for idx, (label, url, key, model_id) in enumerate(active_routes):
             if not key or not url.startswith('http'):
@@ -103,8 +114,9 @@ class SmartRouter(BaseHTTPRequestHandler):
             payload['model'] = model_id
             payload['stream'] = False
             payload.pop('stream_options', None)
-            if 'generativelanguage.googleapis.com' in url or VAL_PROXY and VAL_PROXY in url:
-              payload['reasoning_effort'] = 'low'
+            if VAL_PROXY and VAL_PROXY in url:
+                payload['reasoning_effort'] = 'low'
+
             headers = {
                 'Authorization': f'Bearer {key}',
                 'Content-Type': 'application/json',
@@ -147,22 +159,18 @@ class SmartRouter(BaseHTTPRequestHandler):
             except urllib.error.HTTPError as e:
                 last_code = e.code
                 last_err = e.read()
-                if e.code in (404, 410, 413, 429, 502, 503, 504):
-                    reason = (
-                        'Rate limit (429)' if e.code == 429
-                        else ('Model retired (410)' if e.code == 410
-                        else ('Payload too large (413)' if e.code == 413
-                        else f'Upstream error ({e.code})'))
-                    )
+                if e.code in (400, 404, 410, 413, 429, 502, 503, 504):
+                    COOLDOWNS[model_id] = time.time() + COOLDOWN_SEC
                     next_name = active_routes[idx + 1][0] if idx + 1 < len(active_routes) else 'none'
-                    notify_tg(f'⚡ Mimi notice: {label} hit {reason} — switching to {next_name}...')
+                    notify_tg(f'⚡ {label} hit {e.code} (paused 5m) → switching to {next_name}...')
                     continue
                 break
             except Exception as e:
                 last_code = 502
                 last_err = json.dumps({'error': str(e)}).encode()
+                COOLDOWNS[model_id] = time.time() + COOLDOWN_SEC
                 next_name = active_routes[idx + 1][0] if idx + 1 < len(active_routes) else 'none'
-                notify_tg(f'⚡ Mimi notice: {label} connection error — switching to {next_name}...')
+                notify_tg(f'⚡ {label} timed out (paused 5m) → switching to {next_name}...')
                 continue
 
         self.send_response(last_code)
@@ -178,7 +186,7 @@ if __name__ == '__main__':
 EOF
 python3 /tmp/router.py &
 
-# 2. Point nanobot to the SmartRouter + Telegram
+# 2. Point nanobot to SmartRouter + Manual /model Presets
 cat <<EOF > /root/.nanobot/config.json
 {
   "providers": {
@@ -193,6 +201,34 @@ cat <<EOF > /root/.nanobot/config.json
       "model": "smart-auto",
       "maxTokens": 4096,
       "contextWindowTokens": 65536,
+      "temperature": 0.2
+    },
+    "gemini-3.8": {
+      "provider": "custom",
+      "model": "gemini-3.8-flash",
+      "maxTokens": 4096,
+      "contextWindowTokens": 65536,
+      "temperature": 0.2
+    },
+    "nemotron-550b": {
+      "provider": "custom",
+      "model": "nvidia/nemotron-3-ultra-550b-a55b",
+      "maxTokens": 4096,
+      "contextWindowTokens": 65536,
+      "temperature": 0.2
+    },
+    "mistral-large": {
+      "provider": "custom",
+      "model": "mistralai/mistral-large-4",
+      "maxTokens": 4096,
+      "contextWindowTokens": 65536,
+      "temperature": 0.2
+    },
+    "groq-qwen": {
+      "provider": "custom",
+      "model": "qwen/qwen3.8-27b",
+      "maxTokens": 4096,
+      "contextWindowTokens": 32768,
       "temperature": 0.2
     }
   },
