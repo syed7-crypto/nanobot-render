@@ -61,6 +61,7 @@ def notify_tg(text):
 
 ROUTES = [
     ('Google AI Studio (gemini-3.8-flash)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.8-flash'),
+    ('Google AI Studio (gemini-3.6-flash)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.6-flash'),
     ('Google AI Studio (gemini-3.5-flash-lite)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.5-flash-lite'),
     ('NVIDIA NIM (nemotron-3-ultra-550b)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3-ultra-550b-a55b'),
     ('NVIDIA NIM (mistral-large-4)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'mistralai/mistral-large-4'),
@@ -70,6 +71,7 @@ ROUTES = [
 
 VISION_ROUTES = [
     ('Google AI Studio Vision (gemini-3.8-flash)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.8-flash'),
+    ('Google AI Studio (gemini-3.6-flash)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.6-flash'),
     ('Google AI Studio Vision (gemini-3.5-flash-lite)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.5-flash-lite'),
     ('NVIDIA NIM Vision (nemotron-3.5-super-vl)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3.5-super-vl-120b-a12b'),
     ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
@@ -101,6 +103,7 @@ class SmartRouter(BaseHTTPRequestHandler):
             payload = dict(raw_body)
             payload['model'] = model_id
             payload['stream'] = False
+            payload.pop('stream_options', None)
             headers = {
                 'Authorization': f'Bearer {key}',
                 'Content-Type': 'application/json',
