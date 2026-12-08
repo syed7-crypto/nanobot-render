@@ -28,11 +28,12 @@ if [ -n "$GITHUB_STATE_REPO" ] && [ -n "$GITHUB_PAT" ]; then
   ) &
 fi
 
-# 1.5 Write & start Smart Multi-Provider Router with Cooldowns + Direct Model Pinning
+# 1.5 Write Smart Multi-Provider Router with Cooldowns + Direct Model Pinning
 cat << 'EOF' > /tmp/router.py
 import os, json, time, urllib.request, urllib.error
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
+FREELMAPI_KEY = os.environ.get('FREELMAPI_API_KEY', '')
 NVIDIA_KEY = os.environ.get('NVIDIA_API_KEY', '')
 OPENROUTER_KEY = os.environ.get('OPENROUTER_API_KEY', '')
 GROQ_KEY = os.environ.get('GROQ_API_KEY', '')
@@ -41,8 +42,12 @@ GEMINI_KEY = os.environ.get('GEMINI_API_KEY', '')
 TG_TOKEN = os.environ.get('TELEGRAM_TOKEN', '')
 CHAT_ID = '1742195894'
 
-COOLDOWN_SEC = 300  # 5-minute cooldown after an error/503/429
-COOLDOWNS = {}      # {model_id: expire_timestamp}
+COOLDOWN_SEC = 300
+ROUTE_CONFIG_COOLDOWN_SEC = 3600
+TRANSIENT_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
+ROUTE_CONFIG_HTTP_CODES = {401, 403, 404, 410}
+REQUEST_FATAL_HTTP_CODES = {413, 422}
+COOLDOWNS = {}      # {route_label: expire_timestamp}
 last_alert = 0
 
 def notify_tg(text):
@@ -63,22 +68,24 @@ def notify_tg(text):
         pass
 
 ROUTES = [
+    ('FreeLLMAPI (auto)', 'https://freellmapi-instance.onrender.com/v1/chat/completions', FREELMAPI_KEY, 'auto'),
     ('Google AI Studio (gemini-3.8-flash)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.8-flash'),
     ('NVIDIA NIM (nemotron-3-ultra-550b)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3-ultra-550b-a55b'),
-    ('NVIDIA NIM (mistral-large-4)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'mistralai/mistral-large-4'),
+    ('NVIDIA NIM (mistral-large-4)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'mistralai/mistral-large-4-1t-a52b'),
     ('Google AI Studio (gemini-3.5-flash-lite)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.5-flash-lite'),
     ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
     ('Groq (qwen/qwen3.8-27b)', 'https://api.groq.com/openai/v1/chat/completions', GROQ_KEY, 'qwen/qwen3.8-27b'),
 ]
 
 VISION_ROUTES = [
+    ('FreeLLMAPI Vision (auto)', 'https://freellmapi-instance.onrender.com/v1/chat/completions', FREELMAPI_KEY, 'auto'),
     ('Google AI Studio Vision (gemini-3.8-flash)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.8-flash'),
     ('NVIDIA NIM Vision (nemotron-3.5-super-vl)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3.5-super-vl-120b-a12b'),
-    ('NVIDIA NIM Vision (mistral-large-4)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'mistralai/mistral-large-4'),
+    ('NVIDIA NIM Vision (mistral-large-4)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'mistralai/mistral-large-4-1t-a52b'),
     ('OpenRouter (openrouter/free)', 'https://openrouter.ai/api/v1/chat/completions', OPENROUTER_KEY, 'openrouter/free'),
 ]
 
-ALL_ROUTES = {m: (lbl, u, k, m) for (lbl, u, k, m) in (ROUTES + VISION_ROUTES)}
+ALL_ROUTES = {m: (lbl, u, k, m) for (lbl, u, k, m) in reversed(ROUTES + VISION_ROUTES)}
 
 class SmartRouter(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -102,7 +109,7 @@ class SmartRouter(BaseHTTPRequestHandler):
             )
             pool = VISION_ROUTES if has_image else ROUTES
             now = time.time()
-            active_routes = [r for r in pool if COOLDOWNS.get(r[3], 0) <= now] or pool
+            active_routes = [r for r in pool if COOLDOWNS.get(r[0], 0) <= now] or pool
 
         last_err = b'{"error": "All providers failed"}'
         last_code = 502
@@ -126,9 +133,10 @@ class SmartRouter(BaseHTTPRequestHandler):
                 headers['HTTP-Referer'] = 'https://github.com/syed7-crypto'
                 headers['X-Title'] = 'mimikyu-nanobot'
 
+            req_timeout = 45 if 'freellmapi-instance.onrender.com' in url else 25
             req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method='POST')
             try:
-                with urllib.request.urlopen(req, timeout=25) as r:
+                with urllib.request.urlopen(req, timeout=req_timeout) as r:
                     resp = r.read()
                     data = json.loads(resp)
                     choice = (data.get('choices') or [{}])[0]
@@ -158,19 +166,28 @@ class SmartRouter(BaseHTTPRequestHandler):
                     return
             except urllib.error.HTTPError as e:
                 last_code = e.code
-                last_err = e.read()
-                if e.code in (400, 404, 410, 413, 429, 502, 503, 504):
-                    COOLDOWNS[model_id] = time.time() + COOLDOWN_SEC
-                    next_name = active_routes[idx + 1][0] if idx + 1 < len(active_routes) else 'none'
-                    notify_tg(f'⚡ {label} hit {e.code} (paused 5m) → switching to {next_name}...')
-                    continue
-                break
-            except Exception as e:
+                last_err = e.read() or json.dumps({'error': f'Provider returned HTTP {e.code}'}).encode()
+                if e.code in TRANSIENT_HTTP_CODES:
+                    COOLDOWNS[label] = time.time() + COOLDOWN_SEC
+                    pause = 'paused 5m'
+                elif e.code in ROUTE_CONFIG_HTTP_CODES:
+                    COOLDOWNS[label] = time.time() + ROUTE_CONFIG_COOLDOWN_SEC
+                    pause = 'paused 60m; check provider configuration'
+                elif e.code in REQUEST_FATAL_HTTP_CODES:
+                    break
+                elif e.code == 400:
+                    pause = 'not paused'
+                else:
+                    break
+                next_name = active_routes[idx + 1][0] if idx + 1 < len(active_routes) else 'none'
+                notify_tg(f'⚡ {label} returned HTTP {e.code} ({pause}) → switching to {next_name}...')
+                continue
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
                 last_code = 502
                 last_err = json.dumps({'error': str(e)}).encode()
-                COOLDOWNS[model_id] = time.time() + COOLDOWN_SEC
+                COOLDOWNS[label] = time.time() + COOLDOWN_SEC
                 next_name = active_routes[idx + 1][0] if idx + 1 < len(active_routes) else 'none'
-                notify_tg(f'⚡ {label} timed out (paused 5m) → switching to {next_name}...')
+                notify_tg(f'⚡ {label} request/response failed (paused 5m) → switching to {next_name}...')
                 continue
 
         self.send_response(last_code)
@@ -184,7 +201,6 @@ class SmartRouter(BaseHTTPRequestHandler):
 if __name__ == '__main__':
     ThreadingHTTPServer(('127.0.0.1', 11435), SmartRouter).serve_forever()
 EOF
-python3 /tmp/router.py &
 
 # 2. Point nanobot to SmartRouter + Manual /model Presets
 cat <<EOF > /root/.nanobot/config.json
@@ -199,6 +215,13 @@ cat <<EOF > /root/.nanobot/config.json
     "SmartAuto": {
       "provider": "custom",
       "model": "smart-auto",
+      "maxTokens": 4096,
+      "contextWindowTokens": 65536,
+      "temperature": 0.2
+    },
+    "freellmapi": {
+      "provider": "custom",
+      "model": "auto",
       "maxTokens": 4096,
       "contextWindowTokens": 65536,
       "temperature": 0.2
@@ -219,7 +242,7 @@ cat <<EOF > /root/.nanobot/config.json
     },
     "mistral-large": {
       "provider": "custom",
-      "model": "mistralai/mistral-large-4",
+      "model": "mistralai/mistral-large-4-1t-a52b",
       "maxTokens": 4096,
       "contextWindowTokens": 65536,
       "temperature": 0.2
@@ -252,6 +275,8 @@ cat <<EOF > /root/.nanobot/config.json
   }
 }
 EOF
+
+python3 /tmp/router.py &
 
 # 3. Keep 0.0.0.0:$PORT open for Render & Cloudflare Keep-Alive
 python3 -m http.server "${PORT:-10000}" --bind 0.0.0.0 >/dev/null 2>&1 &
