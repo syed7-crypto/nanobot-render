@@ -61,7 +61,6 @@ def notify_tg(text):
 
 ROUTES = [
     ('Google AI Studio (gemini-3.8-flash)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.8-flash'),
-    ('Google AI Studio (gemini-3.6-flash)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.6-flash'),
     ('Google AI Studio (gemini-3.5-flash-lite)', f'{VAL_PROXY}/v1beta/openai/chat/completions', GEMINI_KEY, 'gemini-3.5-flash-lite'),
     ('NVIDIA NIM (nemotron-3-ultra-550b)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'nvidia/nemotron-3-ultra-550b-a55b'),
     ('NVIDIA NIM (mistral-large-4)', 'https://integrate.api.nvidia.com/v1/chat/completions', NVIDIA_KEY, 'mistralai/mistral-large-4'),
@@ -104,6 +103,8 @@ class SmartRouter(BaseHTTPRequestHandler):
             payload['model'] = model_id
             payload['stream'] = False
             payload.pop('stream_options', None)
+            if 'generativelanguage.googleapis.com' in url or VAL_PROXY and VAL_PROXY in url:
+              payload['reasoning_effort'] = 'low'
             headers = {
                 'Authorization': f'Bearer {key}',
                 'Content-Type': 'application/json',
@@ -115,7 +116,7 @@ class SmartRouter(BaseHTTPRequestHandler):
 
             req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method='POST')
             try:
-                with urllib.request.urlopen(req, timeout=120) as r:
+                with urllib.request.urlopen(req, timeout=25) as r:
                     resp = r.read()
                     data = json.loads(resp)
                     choice = (data.get('choices') or [{}])[0]
