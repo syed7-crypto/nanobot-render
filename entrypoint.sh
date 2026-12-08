@@ -93,7 +93,7 @@ class SmartRouter(BaseHTTPRequestHandler):
 
         last_err = b'{"error": "All providers failed"}'
         last_code = 502
-was_streaming = bool(raw_body.get('stream'))
+        was_streaming = bool(raw_body.get('stream'))
 
         for idx, (label, url, key, model_id) in enumerate(active_routes):
             if not key or not url.startswith('http'):
