@@ -93,12 +93,14 @@ class SmartRouter(BaseHTTPRequestHandler):
 
         last_err = b'{"error": "All providers failed"}'
         last_code = 502
+was_streaming = bool(raw_body.get('stream'))
 
         for idx, (label, url, key, model_id) in enumerate(active_routes):
-            if not key:
+            if not key or not url.startswith('http'):
                 continue
             payload = dict(raw_body)
             payload['model'] = model_id
+            payload['stream'] = False
             headers = {
                 'Authorization': f'Bearer {key}',
                 'Content-Type': 'application/json',
@@ -112,10 +114,31 @@ class SmartRouter(BaseHTTPRequestHandler):
             try:
                 with urllib.request.urlopen(req, timeout=120) as r:
                     resp = r.read()
-                    self.send_response(r.status)
-                    self.send_header('Content-Type', 'application/json')
-                    self.end_headers()
-                    self.wfile.write(resp)
+                    data = json.loads(resp)
+                    choice = (data.get('choices') or [{}])[0]
+                    msg = choice.get('message') or {}
+                    finish = choice.get('finish_reason') or ('tool_calls' if msg.get('tool_calls') else 'stop')
+                    if not msg:
+                        raise ValueError('Empty assistant message')
+
+                    if was_streaming:
+                        cid = data.get('id', 'chatcmpl-router')
+                        created = data.get('created', int(time.time()))
+                        model_used = data.get('model', model_id)
+                        c1 = {'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model_used,
+                              'choices': [{'index': 0, 'delta': msg, 'finish_reason': None}]}
+                        c2 = {'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': model_used,
+                              'choices': [{'index': 0, 'delta': {}, 'finish_reason': finish}]}
+                        sse = f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n".encode()
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/event-stream')
+                        self.end_headers()
+                        self.wfile.write(sse)
+                    else:
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'application/json')
+                        self.end_headers()
+                        self.wfile.write(resp)
                     return
             except urllib.error.HTTPError as e:
                 last_code = e.code
