@@ -31,9 +31,7 @@ fi
 # 1.5 Write Smart Multi-Provider Router with Cooldowns + Direct Model Pinning
 cat << 'EOF' > /tmp/router.py
 import os, sys, json, time, math, threading, urllib.request, urllib.error
-from collections import deque
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal, InvalidOperation
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 FREELMAPI_KEY = os.environ.get('FREELMAPI_API_KEY', '')
@@ -51,48 +49,22 @@ TRANSIENT_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
 ROUTE_CONFIG_HTTP_CODES = {401, 403, 404, 410}
 REQUEST_FATAL_HTTP_CODES = {413, 422}
 MAX_REQUEST_CHARS = 90000
-MAX_REQUESTS_PER_MINUTE = 20
-MAX_REQUESTS_PER_DAY = 300
-
-def parse_token_limit(value):
-    raw = str(value).strip().lower().replace(',', '').replace('_', '')
-    multiplier = 1
-    if raw.endswith('k'):
-        multiplier, raw = 1_000, raw[:-1]
-    elif raw.endswith('m'):
-        multiplier, raw = 1_000_000, raw[:-1]
-    try:
-        amount = Decimal(raw) * multiplier
-        if not amount.is_finite() or amount != amount.to_integral_value():
-            raise ValueError
-        result = int(amount)
-    except (InvalidOperation, ValueError):
-        raise ValueError('MAX_TOKENS_PER_DAY must be a positive token count; K/M suffixes are supported.') from None
-    if result < 1:
-        raise ValueError('MAX_TOKENS_PER_DAY must be greater than zero.')
-    return result
-
-MAX_TOKENS_PER_DAY = parse_token_limit(os.environ.get('MAX_TOKENS_PER_DAY', '5M'))
 IST = timezone(timedelta(hours=5, minutes=30), name='IST')
 STARTED_AT = time.time()
 COOLDOWNS = {}      # {route_label: expire_timestamp}
 last_alert = 0
 STATS_LOCK = threading.Lock()
-REQUEST_TIMES = deque()
 MODEL_STATS = {}
 DAILY_DATE = datetime.now(IST).date()
 DAILY_REQUESTS = 0
 DAILY_TOKENS = 0
-RESERVED_TOKENS = 0
-WARNED_REQUESTS = False
-WARNED_TOKENS = False
 ROUTER_THREAD = None
 USAGE_STATE_PATH = '/root/.nanobot/router_usage.json'
 
-def notify_tg(text, urgent=False):
+def notify_tg(text):
     global last_alert
     now = time.time()
-    if not TG_TOKEN or ((now - last_alert) < 20 and not urgent):
+    if not TG_TOKEN or (now - last_alert) < 20:
         return False
     last_alert = now
     try:
@@ -197,65 +169,21 @@ def load_usage_state():
     MODEL_STATS = validated_models
 
 def reset_daily_counters():
-    global DAILY_DATE, DAILY_REQUESTS, DAILY_TOKENS, RESERVED_TOKENS
-    global WARNED_REQUESTS, WARNED_TOKENS
+    global DAILY_DATE, DAILY_REQUESTS, DAILY_TOKENS
     today = datetime.now(IST).date()
     if DAILY_DATE != today:
         DAILY_DATE = today
         DAILY_REQUESTS = 0
         DAILY_TOKENS = 0
-        RESERVED_TOKENS = 0
-        WARNED_REQUESTS = False
-        WARNED_TOKENS = False
         MODEL_STATS.clear()
         persist_usage_locked()
 
-def admit_request(reserved_tokens):
-    global DAILY_REQUESTS, RESERVED_TOKENS, WARNED_REQUESTS
-    now = time.monotonic()
+def record_request():
+    global DAILY_REQUESTS
     with STATS_LOCK:
         reset_daily_counters()
-        while REQUEST_TIMES and now - REQUEST_TIMES[0] >= 60:
-            REQUEST_TIMES.popleft()
-        REQUEST_TIMES.append(now)
-        if len(REQUEST_TIMES) > MAX_REQUESTS_PER_MINUTE:
-            return False, None, 0, 'Rate limit exceeded: maximum 20 requests per minute.'
-        if DAILY_REQUESTS >= MAX_REQUESTS_PER_DAY:
-            return False, None, 0, 'Daily request limit reached.'
-        if DAILY_TOKENS + RESERVED_TOKENS + reserved_tokens > MAX_TOKENS_PER_DAY:
-            return False, None, 0, 'Daily token limit reached.'
-
         DAILY_REQUESTS += 1
-        RESERVED_TOKENS += reserved_tokens
-        warning = ''
-        if DAILY_REQUESTS >= math.ceil(MAX_REQUESTS_PER_DAY * 0.8) and not WARNED_REQUESTS:
-            WARNED_REQUESTS = True
-            warning = f'Daily request usage reached {DAILY_REQUESTS}/{MAX_REQUESTS_PER_DAY}.'
-        if not persist_usage_locked():
-            DAILY_REQUESTS -= 1
-            RESERVED_TOKENS -= reserved_tokens
-            if DAILY_REQUESTS < math.ceil(MAX_REQUESTS_PER_DAY * 0.8):
-                WARNED_REQUESTS = False
-            return False, None, 0, 'Usage state unavailable; request blocked.'
-        return True, DAILY_DATE, reserved_tokens, warning
-
-def finish_reservation(request_date, reserved_tokens, actual_tokens=0):
-    global RESERVED_TOKENS, DAILY_TOKENS, WARNED_TOKENS
-    warning = ''
-    with STATS_LOCK:
-        reset_daily_counters()
-        if request_date == DAILY_DATE:
-            RESERVED_TOKENS = max(0, RESERVED_TOKENS - reserved_tokens)
-        if actual_tokens:
-            DAILY_TOKENS += actual_tokens
-            if DAILY_TOKENS >= math.ceil(MAX_TOKENS_PER_DAY * 0.8) and not WARNED_TOKENS:
-                WARNED_TOKENS = True
-                warning = f'Daily token usage reached {DAILY_TOKENS:,}/{MAX_TOKENS_PER_DAY:,}.'
         persist_usage_locked()
-    if warning:
-        if not notify_tg('⚠️ ' + warning, urgent=True):
-            with STATS_LOCK:
-                WARNED_TOKENS = False
 
 def record_attempt_start(label, model_id):
     with STATS_LOCK:
@@ -272,12 +200,16 @@ def record_attempt_start(label, model_id):
     return time.monotonic()
 
 def record_attempt_finish(label, succeeded, started_at, tokens=0):
+    global DAILY_TOKENS
     elapsed_ms = (time.monotonic() - started_at) * 1000
     with STATS_LOCK:
         entry = MODEL_STATS[label]
         entry['successes' if succeeded else 'errors'] += 1
         entry['latency_ms_total'] += elapsed_ms
         entry['tokens'] += tokens
+        if succeeded:
+            reset_daily_counters()
+            DAILY_TOKENS += tokens
         persist_usage_locked()
 
 def estimate_tokens(value):
@@ -307,9 +239,6 @@ def get_stats():
     now = time.time()
     with STATS_LOCK:
         reset_daily_counters()
-        monotonic_now = time.monotonic()
-        while REQUEST_TIMES and monotonic_now - REQUEST_TIMES[0] >= 60:
-            REQUEST_TIMES.popleft()
         models = {
             label: {
                 **entry,
@@ -325,12 +254,7 @@ def get_stats():
         return {
             'date_ist': DAILY_DATE.isoformat(),
             'daily_requests': DAILY_REQUESTS,
-            'daily_request_limit': MAX_REQUESTS_PER_DAY,
             'daily_tokens': DAILY_TOKENS,
-            'reserved_tokens': RESERVED_TOKENS,
-            'daily_token_limit': MAX_TOKENS_PER_DAY,
-            'requests_last_minute': len(REQUEST_TIMES),
-            'requests_per_minute_limit': MAX_REQUESTS_PER_MINUTE,
             'models': models,
             'active_cooldowns_seconds': cooldowns
         }
@@ -367,10 +291,8 @@ def format_stats():
     stats = get_stats()
     lines = [
         f"Router stats ({stats['date_ist']} IST)",
-        f"Requests: {stats['daily_requests']}/{stats['daily_request_limit']} today; "
-        f"{stats['requests_last_minute']}/{stats['requests_per_minute_limit']} in the last minute",
-        f"Tokens: {stats['daily_tokens']:,} used + {stats['reserved_tokens']:,} reserved "
-        f"/ {stats['daily_token_limit']:,}"
+        f"Requests: {stats['daily_requests']} today",
+        f"Tokens used: {stats['daily_tokens']:,}"
     ]
     for label, model in stats['models'].items():
         lines.append(
@@ -428,7 +350,6 @@ class SmartRouter(BaseHTTPRequestHandler):
         send_json(self, 200, get_stats())
 
     def do_POST(self):
-        global WARNED_REQUESTS
         try:
             length = int(self.headers.get('Content-Length', 0))
             raw_body = json.loads(self.rfile.read(length))
@@ -454,25 +375,7 @@ class SmartRouter(BaseHTTPRequestHandler):
         if not trim_old_turns(raw_body):
             send_json(self, 413, {'error': 'Request is too large after trimming older chat turns'})
             return
-        estimated_input_tokens = estimate_tokens(raw_body)
-        requested_output_limits = []
-        for field in ('max_tokens', 'max_completion_tokens'):
-            try:
-                value = int(raw_body.get(field))
-                if value > 0:
-                    requested_output_limits.append(value)
-            except (TypeError, ValueError):
-                pass
-        output_limit = min(requested_output_limits) if requested_output_limits else 4096
-        admitted, request_date, reservation, budget_message = admit_request(
-            estimated_input_tokens + output_limit
-        )
-        if admitted and budget_message and not notify_tg('⚠️ ' + budget_message, urgent=True):
-            with STATS_LOCK:
-                WARNED_REQUESTS = False
-        if not admitted:
-            send_json(self, 429, {'error': budget_message})
-            return
+        record_request()
 
         if requested_model != 'smart-auto' and requested_model in ALL_ROUTES:
             active_routes = [ALL_ROUTES[requested_model]]
@@ -497,12 +400,6 @@ class SmartRouter(BaseHTTPRequestHandler):
                     continue
                 payload = dict(raw_body)
                 payload['model'] = model_id
-                if 'max_tokens' in payload:
-                    payload['max_tokens'] = output_limit
-                if 'max_completion_tokens' in payload:
-                    payload['max_completion_tokens'] = output_limit
-                if 'max_tokens' not in payload and 'max_completion_tokens' not in payload:
-                    payload['max_tokens'] = output_limit
                 payload['stream'] = False
                 payload.pop('stream_options', None)
                 if VAL_PROXY and VAL_PROXY in url:
@@ -535,8 +432,6 @@ class SmartRouter(BaseHTTPRequestHandler):
                             raise ValueError('Empty assistant message')
                         used_tokens = response_tokens(data, raw_body, msg)
                         record_attempt_finish(label, True, attempt_started, used_tokens)
-                        finish_reservation(request_date, reservation, used_tokens)
-                        reservation = 0
                         self.send_completion(data, was_streaming, model_id)
                         return
                 except urllib.error.HTTPError as e:
@@ -577,9 +472,8 @@ class SmartRouter(BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             self.wfile.write(last_err)
-        finally:
-            if reservation:
-                finish_reservation(request_date, reservation)
+        except (BrokenPipeError, ConnectionResetError):
+            return
 
     def log_message(self, *a):
         pass
@@ -622,42 +516,36 @@ cat <<EOF > /root/.nanobot/config.json
     "SmartAuto": {
       "provider": "custom",
       "model": "smart-auto",
-      "maxTokens": 4096,
       "contextWindowTokens": 24000,
       "temperature": 0.2
     },
     "freellmapi": {
       "provider": "custom",
       "model": "auto",
-      "maxTokens": 4096,
       "contextWindowTokens": 24000,
       "temperature": 0.2
     },
     "gemini-3.8": {
       "provider": "custom",
       "model": "gemini-3.8-flash",
-      "maxTokens": 4096,
       "contextWindowTokens": 24000,
       "temperature": 0.2
     },
     "nemotron-550b": {
       "provider": "custom",
       "model": "nvidia/nemotron-3-ultra-550b-a55b",
-      "maxTokens": 4096,
       "contextWindowTokens": 24000,
       "temperature": 0.2
     },
     "mistral-large": {
       "provider": "custom",
       "model": "mistralai/mistral-large-4-1t-a52b",
-      "maxTokens": 4096,
       "contextWindowTokens": 24000,
       "temperature": 0.2
     },
     "groq-qwen": {
       "provider": "custom",
       "model": "qwen/qwen3.8-27b",
-      "maxTokens": 4096,
       "contextWindowTokens": 24000,
       "temperature": 0.2
     }
