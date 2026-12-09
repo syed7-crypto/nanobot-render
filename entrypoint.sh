@@ -41,7 +41,7 @@ GROQ_KEY = os.environ.get('GROQ_API_KEY', '')
 VAL_PROXY = os.environ.get('VAL_PROXY_URL', '').rstrip('/')
 GEMINI_KEY = os.environ.get('GEMINI_API_KEY', '')
 TG_TOKEN = os.environ.get('TELEGRAM_TOKEN', '')
-CHAT_ID = '1742195894'
+ALERT_CHAT_ID = os.environ.get('TELEGRAM_ALERT_CHAT_ID', '-5487426240')
 
 COOLDOWN_SEC = 300
 ROUTE_CONFIG_COOLDOWN_SEC = 3600
@@ -72,7 +72,7 @@ def notify_tg(text, urgent=False):
     try:
         req = urllib.request.Request(
             f'https://api.telegram.org/bot{TG_TOKEN}/sendMessage',
-            data=json.dumps({'chat_id': CHAT_ID, 'text': text}).encode(),
+            data=json.dumps({'chat_id': ALERT_CHAT_ID, 'text': text}).encode(),
             headers={'Content-Type': 'application/json'},
             method='POST'
         )
@@ -493,7 +493,11 @@ class SmartRouter(BaseHTTPRequestHandler):
                         f'All providers remained unavailable after {MAX_CHAIN_RETRIES} retries. '
                         'Reply "continue" to retry your request with this conversation context.'
                     )
-                    notify_tg('⚠️ ' + message, urgent=True)
+                    notify_tg(
+                        f'⚠️ Provider retries exhausted after {MAX_CHAIN_RETRIES} retries. '
+                        'The continue prompt was returned to the originating conversation.',
+                        urgent=True
+                    )
                     self.send_completion(make_completion(message, requested_model), was_streaming, requested_model)
                     return
 
