@@ -420,7 +420,7 @@ class SmartRouter(BaseHTTPRequestHandler):
                         headers['HTTP-Referer'] = 'https://github.com/syed7-crypto'
                         headers['X-Title'] = 'mimikyu-nanobot'
 
-                    req_timeout = 45 if 'freellmapi-instance.onrender.com' in url else 25
+                    req_timeout = 125 if 'freellmapi-instance.onrender.com' in url else 25
                     req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method='POST')
                     attempt_started = record_attempt_start(label, model_id)
                     try:
