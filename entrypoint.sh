@@ -49,6 +49,8 @@ TRANSIENT_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
 ROUTE_CONFIG_HTTP_CODES = {401, 403, 404, 410}
 REQUEST_FATAL_HTTP_CODES = {413, 422}
 MAX_REQUEST_CHARS = 90000
+RETRY_DELAYS_SEC = (30, 60, 105, 150, 195, 240, 285, 330, 375, 420)
+MAX_CHAIN_RETRIES = len(RETRY_DELAYS_SEC)
 IST = timezone(timedelta(hours=5, minutes=30), name='IST')
 STARTED_AT = time.time()
 COOLDOWNS = {}      # {route_label: expire_timestamp}
@@ -61,10 +63,10 @@ DAILY_TOKENS = 0
 ROUTER_THREAD = None
 USAGE_STATE_PATH = '/root/.nanobot/router_usage.json'
 
-def notify_tg(text):
+def notify_tg(text, urgent=False):
     global last_alert
     now = time.time()
-    if not TG_TOKEN or (now - last_alert) < 20:
+    if not TG_TOKEN or ((now - last_alert) < 20 and not urgent):
         return False
     last_alert = now
     try:
@@ -395,83 +397,112 @@ class SmartRouter(BaseHTTPRequestHandler):
         last_code = 502
 
         try:
-            for idx, (label, url, key, model_id) in enumerate(active_routes):
-                if not key or not url.startswith('http'):
-                    continue
-                payload = dict(raw_body)
-                payload['model'] = model_id
-                payload['stream'] = False
-                payload.pop('stream_options', None)
-                if VAL_PROXY and VAL_PROXY in url:
-                    payload['reasoning_effort'] = 'low'
+            retry_number = 0
+            while True:
+                should_retry = False
+                stop_retries = False
+                for idx, (label, url, key, model_id) in enumerate(active_routes):
+                    if not key or not url.startswith('http'):
+                        continue
+                    payload = dict(raw_body)
+                    payload['model'] = model_id
+                    payload['stream'] = False
+                    payload.pop('stream_options', None)
+                    if VAL_PROXY and VAL_PROXY in url:
+                        payload['reasoning_effort'] = 'low'
 
-                headers = {
-                    'Authorization': f'Bearer {key}',
-                    'Content-Type': 'application/json',
-                    'User-Agent': 'mimikyu-nanobot/1.0'
-                }
-                if 'openrouter.ai' in url:
-                    headers['HTTP-Referer'] = 'https://github.com/syed7-crypto'
-                    headers['X-Title'] = 'mimikyu-nanobot'
+                    headers = {
+                        'Authorization': f'Bearer {key}',
+                        'Content-Type': 'application/json',
+                        'User-Agent': 'mimikyu-nanobot/1.0'
+                    }
+                    if 'openrouter.ai' in url:
+                        headers['HTTP-Referer'] = 'https://github.com/syed7-crypto'
+                        headers['X-Title'] = 'mimikyu-nanobot'
 
-                req_timeout = 45 if 'freellmapi-instance.onrender.com' in url else 25
-                req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method='POST')
-                attempt_started = record_attempt_start(label, model_id)
-                try:
-                    with urllib.request.urlopen(req, timeout=req_timeout) as r:
-                        resp = r.read()
-                        data = json.loads(resp)
-                        if not isinstance(data, dict):
-                            raise ValueError('Provider returned an invalid response')
-                        choices = data.get('choices')
-                        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-                            raise ValueError('Provider returned an invalid response')
-                        choice = choices[0]
-                        msg = choice.get('message') or {}
-                        if not isinstance(msg, dict) or not msg:
-                            raise ValueError('Empty assistant message')
-                        used_tokens = response_tokens(data, raw_body, msg)
-                        record_attempt_finish(label, True, attempt_started, used_tokens)
-                        self.send_completion(data, was_streaming, model_id)
-                        return
-                except urllib.error.HTTPError as e:
-                    record_attempt_finish(label, False, attempt_started)
-                    last_code = e.code
-                    last_err = e.read() or json.dumps({'error': f'Provider returned HTTP {e.code}'}).encode()
-                    if e.code in TRANSIENT_HTTP_CODES:
-                        cooldown = COOLDOWN_SEC
-                        pause = 'paused 5m'
-                    elif e.code in ROUTE_CONFIG_HTTP_CODES:
-                        cooldown = ROUTE_CONFIG_COOLDOWN_SEC
-                        pause = 'paused 60m; check provider configuration'
-                    elif e.code in REQUEST_FATAL_HTTP_CODES:
-                        break
-                    elif e.code == 400:
-                        cooldown = 0
-                        pause = 'not paused'
-                    else:
-                        break
-                    if cooldown:
+                    req_timeout = 45 if 'freellmapi-instance.onrender.com' in url else 25
+                    req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method='POST')
+                    attempt_started = record_attempt_start(label, model_id)
+                    try:
+                        with urllib.request.urlopen(req, timeout=req_timeout) as r:
+                            resp = r.read()
+                            data = json.loads(resp)
+                            if not isinstance(data, dict):
+                                raise ValueError('Provider returned an invalid response')
+                            choices = data.get('choices')
+                            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                                raise ValueError('Provider returned an invalid response')
+                            choice = choices[0]
+                            msg = choice.get('message') or {}
+                            if not isinstance(msg, dict) or not msg:
+                                raise ValueError('Empty assistant message')
+                            used_tokens = response_tokens(data, raw_body, msg)
+                            record_attempt_finish(label, True, attempt_started, used_tokens)
+                            self.send_completion(data, was_streaming, model_id)
+                            return
+                    except urllib.error.HTTPError as e:
+                        record_attempt_finish(label, False, attempt_started)
+                        last_code = e.code
+                        last_err = e.read() or json.dumps({'error': f'Provider returned HTTP {e.code}'}).encode()
+                        if e.code in TRANSIENT_HTTP_CODES:
+                            cooldown = COOLDOWN_SEC
+                            pause = 'paused 5m'
+                            should_retry = True
+                        elif e.code in ROUTE_CONFIG_HTTP_CODES:
+                            cooldown = ROUTE_CONFIG_COOLDOWN_SEC
+                            pause = 'paused 60m; check provider configuration'
+                        elif e.code in REQUEST_FATAL_HTTP_CODES:
+                            stop_retries = True
+                            break
+                        elif e.code == 400:
+                            cooldown = 0
+                            pause = 'not paused'
+                        else:
+                            stop_retries = True
+                            break
+                        if cooldown:
+                            with STATS_LOCK:
+                                COOLDOWNS[label] = time.time() + cooldown
+                        next_name = active_routes[idx + 1][0] if idx + 1 < len(active_routes) else 'none'
+                        notify_tg(f'⚡ {label} returned HTTP {e.code} ({pause}) → switching to {next_name}...')
+                        continue
+                    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+                        record_attempt_finish(label, False, attempt_started)
+                        last_code = 502
+                        last_err = json.dumps({'error': str(e)}).encode()
                         with STATS_LOCK:
-                            COOLDOWNS[label] = time.time() + cooldown
-                    next_name = active_routes[idx + 1][0] if idx + 1 < len(active_routes) else 'none'
-                    notify_tg(f'⚡ {label} returned HTTP {e.code} ({pause}) → switching to {next_name}...')
-                    continue
-                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
-                    record_attempt_finish(label, False, attempt_started)
-                    last_code = 502
-                    last_err = json.dumps({'error': str(e)}).encode()
-                    with STATS_LOCK:
-                        COOLDOWNS[label] = time.time() + COOLDOWN_SEC
-                    next_name = active_routes[idx + 1][0] if idx + 1 < len(active_routes) else 'none'
-                    notify_tg(f'⚡ {label} request/response failed (paused 5m) → switching to {next_name}...')
+                            COOLDOWNS[label] = time.time() + COOLDOWN_SEC
+                        should_retry = True
+                        next_name = active_routes[idx + 1][0] if idx + 1 < len(active_routes) else 'none'
+                        notify_tg(f'⚡ {label} request/response failed (paused 5m) → switching to {next_name}...')
+                        continue
+
+                if should_retry and not stop_retries and retry_number < MAX_CHAIN_RETRIES:
+                    retry_number += 1
+                    wait_seconds = RETRY_DELAYS_SEC[retry_number - 1]
+                    notify_tg(
+                        f'⏳ All providers failed. Retrying the full provider chain '
+                        f'({retry_number}/{MAX_CHAIN_RETRIES}) in {wait_seconds} seconds.',
+                        urgent=True
+                    )
+                    time.sleep(wait_seconds)
                     continue
 
-            self.send_response(last_code)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Cache-Control', 'no-store')
-            self.end_headers()
-            self.wfile.write(last_err)
+                if should_retry and not stop_retries:
+                    message = (
+                        f'All providers remained unavailable after {MAX_CHAIN_RETRIES} retries. '
+                        'Reply "continue" to retry your request with this conversation context.'
+                    )
+                    notify_tg('⚠️ ' + message, urgent=True)
+                    self.send_completion(make_completion(message, requested_model), was_streaming, requested_model)
+                    return
+
+                self.send_response(last_code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(last_err)
+                return
         except (BrokenPipeError, ConnectionResetError):
             return
 
