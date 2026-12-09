@@ -33,6 +33,7 @@ cat << 'EOF' > /tmp/router.py
 import os, sys, json, time, math, threading, urllib.request, urllib.error
 from collections import deque
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 
 FREELMAPI_KEY = os.environ.get('FREELMAPI_API_KEY', '')
@@ -52,7 +53,26 @@ REQUEST_FATAL_HTTP_CODES = {413, 422}
 MAX_REQUEST_CHARS = 90000
 MAX_REQUESTS_PER_MINUTE = 20
 MAX_REQUESTS_PER_DAY = 300
-MAX_TOKENS_PER_DAY = 1500000
+
+def parse_token_limit(value):
+    raw = str(value).strip().lower().replace(',', '').replace('_', '')
+    multiplier = 1
+    if raw.endswith('k'):
+        multiplier, raw = 1_000, raw[:-1]
+    elif raw.endswith('m'):
+        multiplier, raw = 1_000_000, raw[:-1]
+    try:
+        amount = Decimal(raw) * multiplier
+        if not amount.is_finite() or amount != amount.to_integral_value():
+            raise ValueError
+        result = int(amount)
+    except (InvalidOperation, ValueError):
+        raise ValueError('MAX_TOKENS_PER_DAY must be a positive token count; K/M suffixes are supported.') from None
+    if result < 1:
+        raise ValueError('MAX_TOKENS_PER_DAY must be greater than zero.')
+    return result
+
+MAX_TOKENS_PER_DAY = parse_token_limit(os.environ.get('MAX_TOKENS_PER_DAY', '5M'))
 IST = timezone(timedelta(hours=5, minutes=30), name='IST')
 STARTED_AT = time.time()
 COOLDOWNS = {}      # {route_label: expire_timestamp}
