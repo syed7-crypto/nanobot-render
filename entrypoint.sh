@@ -597,7 +597,7 @@ cat <<EOF > /root/.nanobot/config.json
       "allowFrom": ["1742195894"],
       "groupPolicy": "open",
       "sendToolHints": false,
-      "sendProgress": false
+      "sendProgress": true
     },
     "websocket": {
       "enabled": false
