@@ -624,14 +624,39 @@ CF_BROWSER_TOKEN=${CF_BROWSER_TOKEN}
 EOF
 chmod 600 /root/.nanobot/.env
 
-# 5. Remove LLM-based polling jobs, then run Python preflight checks before nanobot.
-python3 /app/preflight_poller.py \
-  --workspace /root/.nanobot/workspace \
-  --disable-llm-crons
-python3 -u /app/preflight_poller.py \
-  --workspace /root/.nanobot/workspace \
-  --state-file /root/.nanobot/preflight_state.json \
-  --interval "${PREFLIGHT_INTERVAL_SEC:-900}" &
+notify_updates() {
+  if [ -n "$3" ] && [ "$3" != "NO_NEW_UPDATES" ]; then
+    nanobot agent -m "Summarize these new $1 in 3 concise bullets:
+$3" --channel telegram --to "$2" || echo "$1 notification failed" >&2
+  fi
+}
+
+# Prevent the old GitHub polling cron from replaying out of the action log.
+ACTION_LOG=/root/.nanobot/workspace/cron/action.jsonl
+if [ -f "$ACTION_LOG" ] && grep -q '1ad17362' "$ACTION_LOG"; then
+  printf '%s\n' '{"action":"del","params":{"job_id":"1ad17362"}}' >> "$ACTION_LOG"
+fi
+
+# 5. Poll GitHub and Gmail before waking the agent (30 minutes, 08:00-23:59 IST).
+(
+  while true; do
+    sleep 1800
+    HOUR_IST=$(TZ="Asia/Kolkata" date +%H)
+    if [ "$HOUR_IST" -ge 8 ] && [ "$HOUR_IST" -le 23 ]; then
+      if GH_OUT=$(python3 /root/.nanobot/workspace/skills/github-assistant/gh_tool.py status --new-only); then
+        notify_updates GitHub "-5188270404" "$GH_OUT"
+      else
+        echo "GitHub preflight failed" >&2
+      fi
+
+      if MAIL_OUT=$(python3 /root/.nanobot/workspace/skills/gmail-reader/gmail_tool.py unread --new-only); then
+        notify_updates emails "-5518998671" "$MAIL_OUT"
+      else
+        echo "Gmail preflight failed" >&2
+      fi
+    fi
+  done
+) &
 
 # 6. Enable Telegram plugin and start headless gateway
 nanobot plugins enable telegram || true
