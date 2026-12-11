@@ -624,6 +624,15 @@ CF_BROWSER_TOKEN=${CF_BROWSER_TOKEN}
 EOF
 chmod 600 /root/.nanobot/.env
 
-# 5. Enable Telegram plugin and start headless gateway
+# 5. Remove LLM-based polling jobs, then run Python preflight checks before nanobot.
+python3 /app/preflight_poller.py \
+  --workspace /root/.nanobot/workspace \
+  --disable-llm-crons
+python3 -u /app/preflight_poller.py \
+  --workspace /root/.nanobot/workspace \
+  --state-file /root/.nanobot/preflight_state.json \
+  --interval "${PREFLIGHT_INTERVAL_SEC:-900}" &
+
+# 6. Enable Telegram plugin and start headless gateway
 nanobot plugins enable telegram || true
 exec nanobot gateway
